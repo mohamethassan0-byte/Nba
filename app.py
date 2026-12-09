@@ -224,4 +224,292 @@ def style_chart(fig):
         margin=dict(l=10, r=10, t=40, b=10),
         legend=dict(orientation="h", y=1.12),
     )
-    return fig
+    return 
+
+# ------------------------------------------------------------------
+# Sidebar: pick a player
+# ------------------------------------------------------------------
+players_df = all_players()
+teams_df = all_teams()
+
+st.sidebar.title("Controls")
+only_active = st.sidebar.checkbox("Active players only", value=True)
+pool = players_df[players_df["is_active"]] if only_active else players_df
+
+names = pool["full_name"].tolist()
+default_idx = names.index("Stephen Curry") if "Stephen Curry" in names else 0
+player_name = st.sidebar.selectbox("Player", names, index=default_idx)
+player_id = int(pool[pool["full_name"] == player_name]["id"].iloc[0])
+
+st.sidebar.image(
+    f"https://cdn.nba.com/headshots/nba/latest/1040x760/{player_id}.png",
+    use_container_width=True,
+)
+st.sidebar.caption("Data: NBA.com via nba_api, ESPN public feeds.")
+
+tab_profile, tab_log, tab_vs, tab_compare, tab_moves, tab_news = st.tabs(
+    ["Profile", "Game log", "Versus a team", "Compare", "Trades and injuries", "News"]
+)
+
+# ------------------------------------------------------------------
+# Tab 1: Profile and career
+# ------------------------------------------------------------------
+with tab_profile:
+    try:
+        with st.spinner("Loading profile..."):
+            info = player_info(player_id).iloc[0]
+            seasons_df, career_df = career_stats(player_id)
+
+        st.header(player_name)
+        a, b, c, d = st.columns(4)
+        a.metric("Team", f"{info['TEAM_CITY']} {info['TEAM_NAME']}".strip() or "Free agent")
+        b.metric("Position", info["POSITION"] or "n/a")
+        c.metric("Height / Weight", f"{info['HEIGHT']} / {info['WEIGHT']} lb")
+        d.metric("Jersey", f"#{info['JERSEY']}" if info["JERSEY"] else "n/a")
+
+        e, f, g, h = st.columns(4)
+        e.metric("Country", info["COUNTRY"] or "n/a")
+        f.metric("College / School", info["SCHOOL"] or "n/a")
+        draft_text = (
+            f"{info['DRAFT_YEAR']} R{info['DRAFT_ROUND']} #{info['DRAFT_NUMBER']}"
+            if str(info["DRAFT_YEAR"]).isdigit()
+            else "Undrafted"
+        )
+        g.metric("Draft", draft_text)
+        h.metric("Seasons played", info["SEASON_EXP"])
+
+        if not career_df.empty:
+            st.subheader("Career averages (regular season)")
+            cr = career_df.iloc[0]
+            m1, m2, m3, m4, m5 = st.columns(5)
+            m1.metric("PPG", f"{cr['PTS']:.1f}")
+            m2.metric("RPG", f"{cr['REB']:.1f}")
+            m3.metric("APG", f"{cr['AST']:.1f}")
+            m4.metric("FG%", f"{cr['FG_PCT'] * 100:.1f}")
+            m5.metric("3P%", f"{cr['FG3_PCT'] * 100:.1f}")
+
+        st.subheader("Season by season")
+        stat = st.radio(
+            "Stat", ["PTS", "REB", "AST", "STL", "BLK", "FG3M"], horizontal=True
+        )
+        fig = px.bar(
+            seasons_df, x="SEASON_ID", y=stat, color=stat,
+            color_continuous_scale=[[0, ACCENT2], [1, ACCENT]],
+            labels={"SEASON_ID": "Season", stat: f"{stat} per game"},
+        )
+        st.plotly_chart(style_chart(fig), use_container_width=True)
+
+        show_cols = ["SEASON_ID", "TEAM_ABBREVIATION", "GP", "MIN", "PTS", "REB", "AST",
+                     "STL", "BLK", "FG_PCT", "FG3_PCT", "FT_PCT"]
+        st.dataframe(seasons_df[show_cols], use_container_width=True, hide_index=True)
+
+        teams_by_season = seasons_df.groupby("SEASON_ID")["TEAM_ABBREVIATION"].apply(list)
+        movers = teams_by_season[teams_by_season.apply(len) > 1]
+        if len(movers):
+            st.subheader("Mid-season team changes")
+            for season, tlist in movers.items():
+                st.write(f"**{season}**: " + " -> ".join(t for t in tlist if t != "TOT"))
+    except Exception as e:
+        st.error(f"Could not load profile: {e}")
+
+# ------------------------------------------------------------------
+# Tab 2: Game log for one season (regular season, playoffs or both)
+# ------------------------------------------------------------------
+with tab_log:
+    c1, c2 = st.columns(2)
+    season = c1.selectbox("Season", season_list(), key="log_season")
+    kind = c2.radio("Games", ["Regular Season", "Playoffs", "Both"], horizontal=True)
+    try:
+        types = ["Regular Season", "Playoffs"] if kind == "Both" else [kind]
+        frames = [game_log(player_id, season, t) for t in types]
+        log = pd.concat([f for f in frames if not f.empty], ignore_index=True) if any(
+            not f.empty for f in frames
+        ) else pd.DataFrame()
+
+        if log.empty:
+            st.info("No games found for that selection.")
+        else:
+            log = log.sort_values("GAME_DATE")
+            k1, k2, k3, k4 = st.columns(4)
+            k1.metric("Games", len(log))
+            k2.metric("PPG", f"{log['PTS'].mean():.1f}")
+            k3.metric("High", int(log["PTS"].max()))
+            k4.metric("Win rate", f"{(log['WL'] == 'W').mean() * 100:.0f}%")
+
+            fig = go.Figure()
+            fig.add_bar(
+                x=log["GAME_DATE"], y=log["PTS"], name="Points",
+                marker_color=[GREEN if w == "W" else RED for w in log["WL"]],
+                hovertext=log["MATCHUP"],
+            )
+            fig.add_scatter(
+                x=log["GAME_DATE"], y=log["PTS"].rolling(10, min_periods=1).mean(),
+                name="10-game average", line=dict(color=ACCENT, width=3),
+            )
+            fig.update_layout(title="Points per game (green = win, red = loss)")
+            st.plotly_chart(style_chart(fig), use_container_width=True)
+
+            cols = ["GAME_DATE", "TYPE", "MATCHUP", "WL", "MIN", "PTS", "REB", "AST",
+                    "STL", "BLK", "FGM", "FGA", "FG3M", "FG3A", "PLUS_MINUS"]
+            st.dataframe(
+                log.sort_values("GAME_DATE", ascending=False)[cols],
+                use_container_width=True, hide_index=True,
+            )
+    except Exception as e:
+        st.error(f"Could not load game log: {e}")
+
+# ------------------------------------------------------------------
+# Tab 3: Player versus a specific team, game by game
+# ------------------------------------------------------------------
+with tab_vs:
+    st.subheader(f"{player_name} against a specific team")
+    team_names = teams_df.sort_values("full_name")["full_name"].tolist()
+    v1, v2, v3 = st.columns([2, 1, 1])
+    opp_name = v1.selectbox(
+        "Opponent", team_names,
+        index=team_names.index("Brooklyn Nets") if "Brooklyn Nets" in team_names else 0,
+    )
+    years = v2.slider("Seasons to search", 1, 15, 6)
+    playoffs = v3.checkbox("Include playoffs", value=True)
+    opp_abbr = teams_df[teams_df["full_name"] == opp_name]["abbreviation"].iloc[0]
+
+    if st.button("Load games", type="primary"):
+        with st.spinner(f"Searching {years} seasons of games vs {opp_name}..."):
+            vs = all_games_vs_team(player_id, opp_abbr, years, playoffs)
+        st.session_state["vs_result"] = (player_name, opp_name, vs)
+
+    saved = st.session_state.get("vs_result")
+    if saved and saved[0] == player_name and saved[1] == opp_name:
+        vs = saved[2]
+        if vs.empty:
+            st.info("No games found in that range.")
+        else:
+            t1, t2, t3, t4, t5 = st.columns(5)
+            t1.metric("Games", len(vs))
+            t2.metric("Total points", int(vs["PTS"].sum()))
+            t3.metric("Avg points", f"{vs['PTS'].mean():.1f}")
+            t4.metric("Best game", int(vs["PTS"].max()))
+            t5.metric("Record", f"{(vs['WL'] == 'W').sum()}-{(vs['WL'] == 'L').sum()}")
+
+            chart_df = vs.sort_values("GAME_DATE")
+            fig = px.bar(
+                chart_df, x="GAME_DATE", y="PTS", color="TYPE",
+                color_discrete_map={"Regular Season": ACCENT2, "Playoffs": ACCENT},
+                hover_data=["MATCHUP", "WL", "REB", "AST"],
+                title=f"{player_name} points vs {opp_name}",
+            )
+            fig.add_hline(
+                y=vs["PTS"].mean(), line_dash="dash", line_color="#F5F5F5",
+                annotation_text="average",
+            )
+            st.plotly_chart(style_chart(fig), use_container_width=True)
+
+            cols = ["GAME_DATE", "SEASON", "TYPE", "MATCHUP", "WL", "MIN", "PTS",
+                    "REB", "AST", "STL", "BLK", "FG3M", "PLUS_MINUS"]
+            st.dataframe(vs[cols], use_container_width=True, hide_index=True)
+    else:
+        st.caption("Pick an opponent and tap Load games. Searching many seasons takes a minute.")
+
+# ------------------------------------------------------------------
+# Tab 4: Compare two players
+# ------------------------------------------------------------------
+with tab_compare:
+    st.subheader("Compare two players")
+    other_default = names.index("LeBron James") if "LeBron James" in names else 1
+    other_name = st.selectbox("Second player", names, index=other_default, key="cmp")
+    other_id = int(pool[pool["full_name"] == other_name]["id"].iloc[0])
+    try:
+        _, c_a = career_stats(player_id)
+        _, c_b = career_stats(other_id)
+        stats = ["PTS", "REB", "AST", "STL", "BLK"]
+        va = [float(c_a.iloc[0][s]) for s in stats]
+        vb = [float(c_b.iloc[0][s]) for s in stats]
+
+        fig = go.Figure()
+        fig.add_trace(go.Scatterpolar(r=va + va[:1], theta=stats + stats[:1],
+                                      fill="toself", name=player_name, line_color=ACCENT))
+        fig.add_trace(go.Scatterpolar(r=vb + vb[:1], theta=stats + stats[:1],
+                                      fill="toself", name=other_name, line_color=ACCENT2))
+        fig.update_layout(title="Career per-game averages")
+        st.plotly_chart(style_chart(fig), use_container_width=True)
+
+        table = pd.DataFrame({
+            "Stat": ["Games", "PPG", "RPG", "APG", "SPG", "BPG", "FG%", "3P%", "FT%"],
+            player_name: [c_a.iloc[0][k] for k in ["GP", "PTS", "REB", "AST", "STL", "BLK"]]
+            + [round(c_a.iloc[0][k] * 100, 1) for k in ["FG_PCT", "FG3_PCT", "FT_PCT"]],
+            other_name: [c_b.iloc[0][k] for k in ["GP", "PTS", "REB", "AST", "STL", "BLK"]]
+            + [round(c_b.iloc[0][k] * 100, 1) for k in ["FG_PCT", "FG3_PCT", "FT_PCT"]],
+        })
+        st.dataframe(table, use_container_width=True, hide_index=True)
+
+        st.markdown("**Season-by-season points**")
+        sa, _ = career_stats(player_id)
+        sb, _ = career_stats(other_id)
+        sa["Player"], sb["Player"] = player_name, other_name
+        both = pd.concat([sa, sb])
+        both = both[both["TEAM_ABBREVIATION"] != "TOT"]
+        fig2 = px.line(
+            both, x="SEASON_ID", y="PTS", color="Player", markers=True,
+            color_discrete_sequence=[ACCENT, ACCENT2],
+        )
+        st.plotly_chart(style_chart(fig2), use_container_width=True)
+    except Exception as e:
+        st.error(f"Could not compare players: {e}")
+
+# ------------------------------------------------------------------
+# Tab 5: Trades and injuries
+# ------------------------------------------------------------------
+with tab_moves:
+    left, right = st.columns(2)
+    with left:
+        st.subheader("Trades and signings")
+        only_player = st.checkbox(f"Only {player_name}", value=False)
+        try:
+            tx = recent_transactions()
+            if only_player:
+                tx = tx[tx["TRANSACTION_DESCRIPTION"].str.contains(
+                    player_name.split()[-1], case=False, na=False)]
+            show = tx[["TRANSACTION_DATE", "TEAM_NAME", "TRANSACTION_TYPE",
+                       "TRANSACTION_DESCRIPTION"]].head(200)
+            st.dataframe(show, use_container_width=True, hide_index=True, height=480)
+        except Exception as e:
+            st.warning(f"Transactions feed unavailable right now: {e}")
+    with right:
+        st.subheader("Injury report")
+        try:
+            inj = injury_report()
+            mine = inj[inj["Player"].str.lower() == player_name.lower()]
+            if len(mine):
+                row = mine.iloc[0]
+                st.error(f"{player_name}: {row['Status']} - {row['Details']}")
+            else:
+                st.success(f"{player_name} is not on the injury report.")
+            team_filter = st.selectbox(
+                "Filter by team", ["All teams"] + sorted(inj["Team"].dropna().unique())
+            )
+            view = inj if team_filter == "All teams" else inj[inj["Team"] == team_filter]
+            st.dataframe(view, use_container_width=True, hide_index=True, height=400)
+        except Exception as e:
+            st.warning(f"Injury feed unavailable right now: {e}")
+
+# ------------------------------------------------------------------
+# Tab 6: News
+# ------------------------------------------------------------------
+with tab_news:
+    st.subheader("NBA news")
+    mode = st.radio("Show", [f"About {player_name}", "All NBA news"], horizontal=True)
+    try:
+        query = player_name.split()[-1] if mode.startswith("About") else ""
+        items = nba_news(query)
+        if not items:
+            st.info("No matching headlines right now. Try All NBA news.")
+        for it in items[:25]:
+            st.markdown(
+                f'<div class="news-card"><a href="{it["link"]}" target="_blank">{it["title"]}</a>'
+                f'<br><small>{it["published"]}</small></div>',
+                unsafe_allow_html=True,
+            )
+    except Exception as e:
+        st.warning(f"News feed unavailable right now: {e}")
+
+st.caption(f"Last loaded: {datetime.now().strftime('%Y-%m-%d %H:%M:%S')}")
